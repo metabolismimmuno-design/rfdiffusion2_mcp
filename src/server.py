@@ -1,433 +1,684 @@
-"""MCP Server for RFdiffusion2
+"""FastMCP server for RFdiffusion2 protein backbone design on Modal.
 
-Provides both synchronous and asynchronous (submit) APIs for protein design tools.
+Wraps ~/biomodals/modal_rfdiffusion2.py (deployed once via `modal deploy`) and
+exposes 7 tools:
+  rfdiffusion2_binder_design   — small-molecule binder backbone design (async)
+  rfdiffusion2_enzyme_scaffold — enzyme active-site scaffolding (async)
+  rfdiffusion2_get_status      — poll Modal FunctionCall state
+  rfdiffusion2_get_result      — write outputs to disk, return file list
+  rfdiffusion2_cancel          — cancel a running job
+  rfdiffusion2_list_jobs       — list recent jobs (newest first)
+  rfdiffusion2_list_ligands    — return common ligand codes (local, no Modal)
+
+Requires:
+  modal deploy ~/biomodals/modal_rfdiffusion2.py
+once before first use, so that
+  modal.Function.from_name("rfdiffusion2", "small_molecule_binder")
+  modal.Function.from_name("rfdiffusion2", "enzyme_scaffolding")
+both resolve.
+
+Note: RFdiffusion2 is a full-atom diffusion model for ligand-binding protein
+design, distinct from RFdiffusion v1 (protein-protein binders). It uses its
+own model weights (RFD_173.pt / RFD_140.pt).
 """
 
-from fastmcp import FastMCP
+from __future__ import annotations
+
 from pathlib import Path
-from typing import Optional, List, Dict, Any
-import sys
+from typing import Any, Dict, List, Optional
 
-# Setup paths
-SCRIPT_DIR = Path(__file__).parent.resolve()
-MCP_ROOT = SCRIPT_DIR.parent
-SCRIPTS_DIR = MCP_ROOT / "scripts"
-sys.path.insert(0, str(SCRIPT_DIR))
-sys.path.insert(0, str(SCRIPTS_DIR))
+from fastmcp import FastMCP
 
-from jobs.manager import job_manager
 from utils import (
-    check_script_requirements,
-    get_script_path,
-    handle_script_error,
-    validate_dependencies
+    JobStore,
+    SchemaError,
+    classify_modal_exception,
+    ensure_cache_dirs,
+    generate_job_id,
+    log_path,
+    make_error,
+    make_success,
+    require_absolute_path,
+    require_existing_pdb_file,
+    setup_paths,
+    summarize_files,
+    utcnow_iso,
+    validate_float_range,
+    validate_int_range,
+    validate_run_name,
+    write_outputs_to_disk,
 )
-from loguru import logger
 
-# Create MCP server
-mcp = FastMCP("RFdiffusion2")
+setup_paths()
+ensure_cache_dirs()
 
-# ==============================================================================
-# Job Management Tools (for async operations)
-# ==============================================================================
+mcp = FastMCP("rfdiffusion2_mcp")
+store = JobStore()
 
-@mcp.tool()
-def get_job_status(job_id: str) -> dict:
-    """
-    Get the status of a submitted job.
+RFDIFFUSION2_APP = "rfdiffusion2"
+BINDER_FN = "small_molecule_binder"
+SCAFFOLD_FN = "enzyme_scaffolding"
 
-    Args:
-        job_id: The job ID returned from a submit_* function
-
-    Returns:
-        Dictionary with job status, timestamps, and any errors
-    """
-    return job_manager.get_job_status(job_id)
-
-
-@mcp.tool()
-def get_job_result(job_id: str) -> dict:
-    """
-    Get the results of a completed job.
-
-    Args:
-        job_id: The job ID of a completed job
-
-    Returns:
-        Dictionary with the job results or error if not completed
-    """
-    return job_manager.get_job_result(job_id)
+# Common ligands from modal_rfdiffusion2.py
+COMMON_LIGANDS = {
+    "PH2": "邻苯二甲酸 (Phthalic acid)",
+    "NAD": "烟酰胺腺嘌呤二核苷酸 (NAD)",
+    "ATP": "腺苷三磷酸 (ATP)",
+    "GTP": "鸟苷三磷酸 (GTP)",
+    "FAD": "黄素腺嘌呤二核苷酸 (FAD)",
+    "FMN": "黄素单核苷酸 (FMN)",
+    "HEM": "血红素 (Heme)",
+    "ZN": "锌离子",
+    "MG": "镁离子",
+    "CA": "钙离子",
+    "FE": "铁离子",
+    "OXM": "草酰乙酸 (Oxaloacetate)",
+    "COA": "辅酶A (CoA)",
+    "SAM": "S-腺苷甲硫氨酸 (SAM)",
+}
 
 
-@mcp.tool()
-def get_job_log(job_id: str, tail: int = 50) -> dict:
-    """
-    Get log output from a running or completed job.
+# ---------------------------------------------------------------------------
+# Internal helpers
+# ---------------------------------------------------------------------------
 
-    Args:
-        job_id: The job ID to get logs for
-        tail: Number of lines from end (default: 50, use 0 for all)
-
-    Returns:
-        Dictionary with log lines and total line count
-    """
-    return job_manager.get_job_log(job_id, tail)
-
-
-@mcp.tool()
-def cancel_job(job_id: str) -> dict:
-    """
-    Cancel a running job.
-
-    Args:
-        job_id: The job ID to cancel
-
-    Returns:
-        Success or error message
-    """
-    return job_manager.cancel_job(job_id)
-
-
-@mcp.tool()
-def list_jobs(status: Optional[str] = None) -> dict:
-    """
-    List all submitted jobs.
-
-    Args:
-        status: Filter by status (pending, running, completed, failed, cancelled)
-
-    Returns:
-        List of jobs with their status
-    """
-    return job_manager.list_jobs(status)
-
-
-# ==============================================================================
-# Utility Tools
-# ==============================================================================
-
-@mcp.tool()
-def check_dependencies() -> dict:
-    """
-    Check which dependencies are available for RFdiffusion2 tools.
-
-    Returns:
-        Dictionary showing availability of required dependencies
-    """
-    deps = validate_dependencies()
-
-    # Check specific script requirements
-    script_requirements = {}
-    for script in ["chai1_structure_prediction", "enzyme_active_site_scaffolding", "small_molecule_binder"]:
-        script_requirements[script] = check_script_requirements(script)
-
-    return {
-        "status": "success",
-        "dependencies": deps,
-        "script_requirements": script_requirements,
-        "summary": {
-            "chai1_available": deps["chai_lab"],
-            "rfdiffusion2_available": deps["apptainer"] and deps["rfdf_repo"],
-            "recommendations": [
-                "Install chai-lab for structure prediction: pip install chai-lab" if not deps["chai_lab"] else None,
-                "Install apptainer for RFdiffusion2 tools" if not deps["apptainer"] else None,
-                "Setup RFdiffusion2 repository and containers" if not deps["rfdf_repo"] else None
-            ]
-        }
-    }
-
-
-# ==============================================================================
-# Synchronous Tools (for fast operations)
-# ==============================================================================
-
-@mcp.tool()
-def predict_structure_fast(
-    sequence: str = None,
-    input_file: str = None,
-    output_dir: str = None,
-    recycles: int = 1,
-    timesteps: int = 50
-) -> dict:
-    """
-    Fast protein structure prediction using Chai1 (synchronous - for small sequences only).
-
-    This is a synchronous version for quick predictions with reduced quality settings.
-    For high-quality predictions or longer sequences, use submit_structure_prediction.
-
-    Args:
-        sequence: Single protein sequence (alternative to input_file)
-        input_file: Path to FASTA file with sequences
-        output_dir: Directory to save results
-        recycles: Number of recycles (1 for fast, 3-5 for quality)
-        timesteps: Number of timesteps (50 for fast, 200+ for quality)
-
-    Returns:
-        Dictionary with prediction results and output paths
-    """
-    # Check dependencies
-    req_check = check_script_requirements("chai1_structure_prediction")
-    if not req_check["available"]:
-        return {
-            "status": "error",
-            "error": f"Missing dependencies: {', '.join(req_check['missing_dependencies'])}",
-            "suggestion": "Install chai-lab: pip install chai-lab"
-        }
+def _lookup_fn(fn_name: str):
+    """Resolve a deployed RFdiffusion2 Modal function. Lazy import."""
+    import modal  # noqa: WPS433
 
     try:
-        # Import and run the script function
-        from chai1_structure_prediction import run_chai1_prediction
+        return modal.Function.from_name(RFDIFFUSION2_APP, fn_name)
+    except AttributeError:
+        return modal.Function.lookup(RFDIFFUSION2_APP, fn_name)
 
-        result = run_chai1_prediction(
-            sequence=sequence,
-            input_file=input_file,
-            output_file=output_dir,
-            num_recycles=recycles,
-            num_timesteps=timesteps
+
+def _apply_runtime_overrides(fn, gpu: Optional[str], timeout_min: Optional[int]):
+    """Apply GPU/timeout overrides via with_options if supported."""
+    warnings: List[str] = []
+    if gpu is None and timeout_min is None:
+        return fn, warnings
+
+    kwargs: Dict[str, Any] = {}
+    if gpu is not None:
+        kwargs["gpu"] = gpu
+    if timeout_min is not None:
+        kwargs["timeout"] = timeout_min * 60
+
+    with_options = getattr(fn, "with_options", None)
+    if with_options is None:
+        warnings.append(
+            "This modal version does not support with_options(); "
+            f"falling back to deploy-time settings (requested: {kwargs})."
+        )
+        return fn, warnings
+
+    try:
+        return with_options(**kwargs), warnings
+    except Exception as e:
+        warnings.append(
+            f"with_options({kwargs}) failed: {type(e).__name__}: {e}. "
+            "Falling back to deploy-time settings."
+        )
+        return fn, warnings
+
+
+def _resolve_run_dir(output_dir: str, run_name: Optional[str]) -> Dict[str, Any]:
+    out_abs = require_absolute_path(output_dir, "output_dir")
+    out_abs.mkdir(parents=True, exist_ok=True)
+    if run_name is None:
+        from datetime import datetime
+        run_name = datetime.now().strftime("%y%m%d%H%M")
+    else:
+        validate_run_name(run_name)
+    run_dir = (out_abs / run_name).resolve()
+    return {"output_dir": str(out_abs), "run_name": run_name, "run_dir": str(run_dir)}
+
+
+def _refresh_modal_state(data: Dict[str, Any]) -> Dict[str, Any]:
+    """Poll Modal once for pending/running jobs and update state if done."""
+    if data.get("status") not in ("pending", "running"):
+        return data
+
+    call_id = data.get("modal_call_id")
+    if not call_id:
+        return data
+
+    try:
+        import modal  # noqa: WPS433
+
+        call = modal.FunctionCall.from_id(call_id)
+        try:
+            call.get(timeout=0)
+        except TimeoutError:
+            if data.get("status") == "pending":
+                return store.update(data["job_id"], status="running")
+            return data
+        except Exception as exc:
+            err = classify_modal_exception(exc)
+            return store.update(
+                data["job_id"],
+                status="failed",
+                error=err,
+                finished_at=utcnow_iso(),
+            )
+
+        return store.update(
+            data["job_id"],
+            status="completed",
+            finished_at=utcnow_iso(),
+        )
+    except ImportError:
+        return store.update(
+            data["job_id"],
+            status="failed",
+            error=make_error("MODAL_NOT_INSTALLED",
+                              "modal python package not available in MCP env"),
+            finished_at=utcnow_iso(),
         )
 
-        return {"status": "success", **result}
 
-    except Exception as e:
-        return handle_script_error(e, "chai1_structure_prediction")
-
-
-# ==============================================================================
-# Submit Tools (for long-running operations)
-# ==============================================================================
+# ---------------------------------------------------------------------------
+# Tool: rfdiffusion2_binder_design
+# ---------------------------------------------------------------------------
 
 @mcp.tool()
-def submit_structure_prediction(
-    sequence: str = None,
-    input_file: str = None,
-    output_dir: str = None,
-    recycles: int = 3,
-    timesteps: int = 200,
-    job_name: str = None
-) -> dict:
-    """
-    Submit protein structure prediction for background processing.
-
-    This uses Chai1 to predict protein structures from amino acid sequences.
-    Typical runtime: 5-30+ minutes depending on sequence length and quality settings.
-
-    Args:
-        sequence: Single protein sequence (alternative to input_file)
-        input_file: Path to FASTA file with sequences
-        output_dir: Directory to save results
-        recycles: Number of recycles for accuracy (1=fast, 3=standard, 5=high quality)
-        timesteps: Number of timesteps (50=fast, 200=standard, 500=high quality)
-        job_name: Optional name for tracking the job
-
-    Returns:
-        Dictionary with job_id for tracking. Use:
-        - get_job_status(job_id) to check progress
-        - get_job_result(job_id) to get results when completed
-        - get_job_log(job_id) to see execution logs
-    """
-    script_path = str(get_script_path("chai1_structure_prediction"))
-
-    args = {
-        "recycles": recycles,
-        "timesteps": timesteps
-    }
-
-    if sequence:
-        args["sequence"] = sequence
-    if input_file:
-        args["input"] = input_file
-    if output_dir:
-        args["output"] = output_dir
-
-    return job_manager.submit_job(
-        script_path=script_path,
-        args=args,
-        job_name=job_name or "structure_prediction"
-    )
-
-
-@mcp.tool()
-def submit_enzyme_scaffolding(
-    input_file: str,
-    ligands: str = "NAD,OXM",
-    contigs: str = None,
+def rfdiffusion2_binder_design(
+    pdb_path: str,
+    ligand: str,
+    output_dir: str,
+    run_name: Optional[str] = None,
     num_designs: int = 5,
-    output_dir: str = None,
-    job_name: str = None
+    min_length: int = 50,
+    max_length: int = 150,
+    inference_steps: int = 50,
+    noise_scale: float = 1.0,
+    hotspot_res: str = "auto",
+    binding_radius: float = 8.0,
+    gpu: Optional[str] = None,
+    timeout_min: Optional[int] = None,
 ) -> dict:
-    """
-    Submit enzyme active site scaffolding for background processing.
+    """Design small-molecule binding proteins with RFdiffusion2 (detached, async).
 
-    This designs proteins around enzyme active sites using RFdiffusion2 atomic-level scaffolding.
-    Typical runtime: 15-60+ minutes depending on complexity and number of designs.
+    Submits a binder design job to Modal and returns immediately with a job_id.
+    The PDB must contain the target ligand in its HETATM records.
+    All file paths must be absolute.
 
     Args:
-        input_file: Path to enzyme PDB structure
-        ligands: Ligand codes for active site (e.g., "NAD,OXM", "ATP,MG")
-        contigs: Contig specification for scaffolding (auto-generated if not provided)
-        num_designs: Number of designs to generate (1-20, default: 5)
-        output_dir: Directory to save results
-        job_name: Optional name for tracking the job
+        pdb_path: Absolute path to a .pdb file containing the target ligand.
+        ligand: Three-letter ligand code (e.g. "ATP", "NAD", "PH2").
+            Call rfdiffusion2_list_ligands() for common codes.
+        output_dir: Absolute directory where per-run output folders are written.
+        run_name: Sub-folder name under output_dir. Defaults to YYMMDDHHMM
+            timestamp. Must match ^[a-zA-Z0-9_\\-]{1,64}$.
+        num_designs: Number of binder backbones to generate (1..50, default 5).
+        min_length: Minimum binder length in residues (10..300, default 50).
+        max_length: Maximum binder length in residues (10..300, default 150).
+        inference_steps: Diffusion timesteps (10..200, default 50).
+        noise_scale: Noise scale factor (0.0..2.0, default 1.0).
+        hotspot_res: Hotspot residue spec or 'auto' for automatic detection.
+        binding_radius: Radius around ligand to define binding site (Å), default 8.0.
+        gpu: One of "A10G" | "A100" | "H100". Defaults to deploy-time setting.
+        timeout_min: Modal function timeout in minutes (5..360, default deploy-time).
 
     Returns:
-        Dictionary with job_id for tracking the scaffolding job
+        On success: {"status": "ok", "job_id", "run_dir", "modal_call_id",
+            "modal_fn", "log_path", "warnings", "next_step"}.
+        On error: {"status": "error", "error_code", "message", ...}.
     """
-    script_path = str(get_script_path("enzyme_active_site_scaffolding"))
+    warnings: List[str] = []
 
-    args = {
-        "input": input_file,
-        "ligands": ligands,
-        "num_designs": num_designs
-    }
-
-    if contigs:
-        args["contigs"] = contigs
-    if output_dir:
-        args["output"] = output_dir
-
-    return job_manager.submit_job(
-        script_path=script_path,
-        args=args,
-        job_name=job_name or "enzyme_scaffolding"
-    )
-
-
-@mcp.tool()
-def submit_binder_design(
-    input_file: str = None,
-    ligand: str = None,
-    min_length: int = 30,
-    max_length: int = 100,
-    num_designs: int = 3,
-    output_dir: str = None,
-    job_name: str = None
-) -> dict:
-    """
-    Submit small molecule binder design for background processing.
-
-    This designs protein binders for small molecules using RFdiffusion2.
-    Typical runtime: 15-60+ minutes depending on complexity and number of designs.
-
-    Args:
-        input_file: Path to protein-ligand PDB structure
-        ligand: Ligand code (e.g., "PH2", "ATP", "NAD")
-        min_length: Minimum binder length (10-200, default: 30)
-        max_length: Maximum binder length (20-300, default: 100)
-        num_designs: Number of designs to generate (1-20, default: 3)
-        output_dir: Directory to save results
-        job_name: Optional name for tracking the job
-
-    Returns:
-        Dictionary with job_id for tracking the binder design job
-    """
-    script_path = str(get_script_path("small_molecule_binder"))
-
-    args = {
-        "min_length": min_length,
-        "max_length": max_length,
-        "num_designs": num_designs
-    }
-
-    if input_file:
-        args["input"] = input_file
-    if ligand:
-        args["ligand"] = ligand
-    if output_dir:
-        args["output"] = output_dir
-
-    return job_manager.submit_job(
-        script_path=script_path,
-        args=args,
-        job_name=job_name or "binder_design"
-    )
-
-
-@mcp.tool()
-def list_available_ligands() -> dict:
-    """
-    Get list of available ligands for binder design.
-
-    Returns:
-        Dictionary with available ligand codes and descriptions
-    """
+    # ---- schema validation ----
     try:
-        from small_molecule_binder import run_small_molecule_binder
+        pdb_abs = require_existing_pdb_file(pdb_path, "pdb_path")
+        run_info = _resolve_run_dir(output_dir, run_name)
+        if not ligand or not ligand.strip():
+            raise SchemaError("INVALID_PARAM", "ligand must be a non-empty string (e.g. 'ATP')")
+        ligand = ligand.strip().upper()
+        warnings.extend(validate_int_range(num_designs, "num_designs", 1, 50, warn_above=20))
+        warnings.extend(validate_int_range(min_length, "min_length", 10, 300))
+        warnings.extend(validate_int_range(max_length, "max_length", 10, 300))
+        if min_length > max_length:
+            raise SchemaError("INVALID_PARAM",
+                               f"min_length ({min_length}) > max_length ({max_length})")
+        warnings.extend(validate_int_range(inference_steps, "inference_steps", 10, 200))
+        validate_float_range(noise_scale, "noise_scale", 0.0, 2.0)
+        validate_float_range(binding_radius, "binding_radius", 2.0, 20.0)
+        if gpu is not None and gpu not in {"A10G", "A100", "H100"}:
+            raise SchemaError("INVALID_PARAM",
+                               f"gpu must be 'A10G'|'A100'|'H100', got {gpu!r}")
+        if timeout_min is not None:
+            warnings.extend(validate_int_range(timeout_min, "timeout_min", 5, 360))
+    except SchemaError as e:
+        return e.as_response()
 
-        # This will trigger the --list-ligands functionality
-        result = run_small_molecule_binder(list_ligands=True)
-        return {"status": "success", **result}
-
+    # ---- spawn on Modal ----
+    job_id = generate_job_id()
+    try:
+        fn = _lookup_fn(BINDER_FN)
     except Exception as e:
-        return handle_script_error(e, "small_molecule_binder")
+        return make_error(
+            "MODAL_LOOKUP_FAILED",
+            f"Could not resolve modal function '{RFDIFFUSION2_APP}.{BINDER_FN}'. "
+            f"Did you run 'modal deploy ~/biomodals/modal_rfdiffusion2.py'? "
+            f"Error: {type(e).__name__}: {e}",
+        )
 
+    fn_opt, opt_warnings = _apply_runtime_overrides(fn, gpu, timeout_min)
+    warnings.extend(opt_warnings)
 
-# ==============================================================================
-# Batch Processing Tools
-# ==============================================================================
+    try:
+        call = fn_opt.spawn(
+            pdb_content=pdb_abs.read_bytes(),
+            pdb_name=pdb_abs.name,
+            ligand=ligand,
+            num_designs=num_designs,
+            min_length=min_length,
+            max_length=max_length,
+            inference_steps=inference_steps,
+            noise_scale=noise_scale,
+            hotspot_res=hotspot_res,
+            binding_radius=binding_radius,
+        )
+    except Exception as e:
+        return classify_modal_exception(e)
 
-@mcp.tool()
-def submit_batch_structure_prediction(
-    input_files: List[str],
-    recycles: int = 3,
-    timesteps: int = 200,
-    output_dir: str = None,
-    job_name: str = None
-) -> dict:
-    """
-    Submit batch structure prediction for multiple FASTA files.
+    modal_call_id = getattr(call, "object_id", None) or str(call)
+    created_at = utcnow_iso()
 
-    Processes multiple sequence files in a single job. Suitable for:
-    - Processing many protein sequences at once
-    - Large-scale structure prediction
-    - Parallel processing of independent sequences
-
-    Args:
-        input_files: List of FASTA file paths to process
-        recycles: Number of recycles for accuracy (1=fast, 3=standard, 5=high)
-        timesteps: Number of timesteps (50=fast, 200=standard, 500=high)
-        output_dir: Directory to save all outputs
-        job_name: Optional name for tracking the batch job
-
-    Returns:
-        Dictionary with job_id for tracking the batch prediction
-    """
-    # We'll process files sequentially in the job
-    # For now, submit the first file and note this is a batch job
-    if not input_files:
-        return {"status": "error", "error": "No input files provided"}
-
-    script_path = str(get_script_path("chai1_structure_prediction"))
-
-    # Create a batch processing approach by submitting the first file
-    # In a real implementation, you'd want a dedicated batch script
-    args = {
-        "input": input_files[0],  # Process first file as example
-        "recycles": recycles,
-        "timesteps": timesteps
+    data = {
+        "job_id": job_id,
+        "created_at": created_at,
+        "updated_at": created_at,
+        "status": "pending",
+        "modal_call_id": modal_call_id,
+        "modal_fn": BINDER_FN,
+        "pdb_source": str(pdb_abs),
+        "output_dir": run_info["output_dir"],
+        "run_name": run_info["run_name"],
+        "run_dir": run_info["run_dir"],
+        "params": {
+            "ligand": ligand,
+            "num_designs": num_designs,
+            "min_length": min_length,
+            "max_length": max_length,
+            "inference_steps": inference_steps,
+            "noise_scale": noise_scale,
+            "hotspot_res": hotspot_res,
+            "binding_radius": binding_radius,
+            "gpu": gpu,
+            "timeout_min": timeout_min,
+        },
+        "log_path": str(log_path(job_id)),
+        "warnings": warnings,
     }
+    store.create(job_id, data)
 
-    if output_dir:
-        args["output"] = output_dir
-
-    result = job_manager.submit_job(
-        script_path=script_path,
-        args=args,
-        job_name=job_name or f"batch_prediction_{len(input_files)}_files"
+    return make_success(
+        job_id=job_id,
+        state="pending",
+        modal_fn=BINDER_FN,
+        run_dir=run_info["run_dir"],
+        modal_call_id=modal_call_id,
+        log_path=str(log_path(job_id)),
+        warnings=warnings,
+        next_step=(
+            f"Call rfdiffusion2_get_status('{job_id}') to poll, "
+            f"or rfdiffusion2_get_result('{job_id}') when completed. "
+            f"Typical runtime: 5-15 min for {num_designs} designs on A10G."
+        ),
     )
 
-    result["message"] += f" Processing {len(input_files)} files."
-    result["batch_info"] = {
-        "total_files": len(input_files),
-        "input_files": input_files,
-        "note": "Currently processing files sequentially. Full batch processing can be implemented."
+
+# ---------------------------------------------------------------------------
+# Tool: rfdiffusion2_enzyme_scaffold
+# ---------------------------------------------------------------------------
+
+@mcp.tool()
+def rfdiffusion2_enzyme_scaffold(
+    pdb_path: str,
+    output_dir: str,
+    run_name: Optional[str] = None,
+    ligands: str = "NAD,OXM",
+    contigs: str = "46,A106-106,59,A166-166,2,A169-169,23,A193-193,46",
+    contig_atoms: str = "{'A106':'NE,CD,CZ','A166':'OD1,CG','A169':'NH2,CZ','A193':'NE2,CD2,CE1'}",
+    num_designs: int = 5,
+    inference_steps: int = 50,
+    noise_scale: float = 1.0,
+    gpu: Optional[str] = None,
+    timeout_min: Optional[int] = None,
+) -> dict:
+    """Design enzyme active-site scaffolds with RFdiffusion2 (detached, async).
+
+    Submits a scaffolding job to Modal and returns immediately with a job_id.
+    The PDB must be the reference enzyme structure containing the target ligands.
+    All file paths must be absolute.
+
+    Args:
+        pdb_path: Absolute path to the enzyme .pdb structure.
+        output_dir: Absolute directory where per-run output folders are written.
+        run_name: Sub-folder name under output_dir. Defaults to YYMMDDHHMM timestamp.
+        ligands: Comma-separated ligand codes present in the PDB (e.g. "NAD,OXM").
+        contigs: Contig spec defining fixed/variable regions.
+            Format: "<free_len>,<chain><res>-<chain><res>,..."
+            Example: "46,A106-106,59,A166-166,2,A169-169,23,A193-193,46"
+        contig_atoms: Dict-formatted string of active-site atom selections per residue.
+            Example: "{'A106':'NE,CD,CZ','A166':'OD1,CG'}"
+        num_designs: Number of scaffold backbones to generate (1..50, default 5).
+        inference_steps: Diffusion timesteps (10..200, default 50).
+        noise_scale: Noise scale factor (0.0..2.0, default 1.0).
+        gpu: One of "A10G" | "A100" | "H100". Defaults to deploy-time setting.
+        timeout_min: Modal function timeout in minutes (5..360).
+
+    Returns:
+        On success: {"status": "ok", "job_id", "run_dir", "modal_call_id",
+            "modal_fn", "log_path", "warnings", "next_step"}.
+        On error: {"status": "error", "error_code", "message", ...}.
+    """
+    warnings: List[str] = []
+
+    # ---- schema validation ----
+    try:
+        pdb_abs = require_existing_pdb_file(pdb_path, "pdb_path")
+        run_info = _resolve_run_dir(output_dir, run_name)
+        if not ligands or not ligands.strip():
+            raise SchemaError("INVALID_PARAM", "ligands must be a non-empty string (e.g. 'NAD,OXM')")
+        warnings.extend(validate_int_range(num_designs, "num_designs", 1, 50, warn_above=20))
+        warnings.extend(validate_int_range(inference_steps, "inference_steps", 10, 200))
+        validate_float_range(noise_scale, "noise_scale", 0.0, 2.0)
+        if gpu is not None and gpu not in {"A10G", "A100", "H100"}:
+            raise SchemaError("INVALID_PARAM",
+                               f"gpu must be 'A10G'|'A100'|'H100', got {gpu!r}")
+        if timeout_min is not None:
+            warnings.extend(validate_int_range(timeout_min, "timeout_min", 5, 360))
+    except SchemaError as e:
+        return e.as_response()
+
+    # ---- spawn on Modal ----
+    job_id = generate_job_id()
+    try:
+        fn = _lookup_fn(SCAFFOLD_FN)
+    except Exception as e:
+        return make_error(
+            "MODAL_LOOKUP_FAILED",
+            f"Could not resolve modal function '{RFDIFFUSION2_APP}.{SCAFFOLD_FN}'. "
+            f"Did you run 'modal deploy ~/biomodals/modal_rfdiffusion2.py'? "
+            f"Error: {type(e).__name__}: {e}",
+        )
+
+    fn_opt, opt_warnings = _apply_runtime_overrides(fn, gpu, timeout_min)
+    warnings.extend(opt_warnings)
+
+    try:
+        call = fn_opt.spawn(
+            pdb_content=pdb_abs.read_bytes(),
+            pdb_name=pdb_abs.name,
+            ligands=ligands,
+            contigs=contigs,
+            contig_atoms=contig_atoms,
+            num_designs=num_designs,
+            inference_steps=inference_steps,
+            noise_scale=noise_scale,
+        )
+    except Exception as e:
+        return classify_modal_exception(e)
+
+    modal_call_id = getattr(call, "object_id", None) or str(call)
+    created_at = utcnow_iso()
+
+    data = {
+        "job_id": job_id,
+        "created_at": created_at,
+        "updated_at": created_at,
+        "status": "pending",
+        "modal_call_id": modal_call_id,
+        "modal_fn": SCAFFOLD_FN,
+        "pdb_source": str(pdb_abs),
+        "output_dir": run_info["output_dir"],
+        "run_name": run_info["run_name"],
+        "run_dir": run_info["run_dir"],
+        "params": {
+            "ligands": ligands,
+            "contigs": contigs,
+            "contig_atoms": contig_atoms,
+            "num_designs": num_designs,
+            "inference_steps": inference_steps,
+            "noise_scale": noise_scale,
+            "gpu": gpu,
+            "timeout_min": timeout_min,
+        },
+        "log_path": str(log_path(job_id)),
+        "warnings": warnings,
     }
+    store.create(job_id, data)
 
-    return result
+    return make_success(
+        job_id=job_id,
+        state="pending",
+        modal_fn=SCAFFOLD_FN,
+        run_dir=run_info["run_dir"],
+        modal_call_id=modal_call_id,
+        log_path=str(log_path(job_id)),
+        warnings=warnings,
+        next_step=(
+            f"Call rfdiffusion2_get_status('{job_id}') to poll, "
+            f"or rfdiffusion2_get_result('{job_id}') when completed. "
+            f"Typical runtime: 5-20 min for {num_designs} scaffolds on A10G."
+        ),
+    )
 
 
-# ==============================================================================
-# Entry Point
-# ==============================================================================
+# ---------------------------------------------------------------------------
+# Tool: rfdiffusion2_get_status
+# ---------------------------------------------------------------------------
+
+@mcp.tool()
+def rfdiffusion2_get_status(job_id: str) -> dict:
+    """Return the current status of a submitted RFdiffusion2 job.
+
+    Side effect: if the job is pending/running, polls Modal once; promotes
+    to completed/failed if the FunctionCall has finished.
+
+    Args:
+        job_id: The id returned from rfdiffusion2_binder_design or
+            rfdiffusion2_enzyme_scaffold.
+
+    Returns:
+        {"status": "ok", "job_id", "state", "modal_fn", "created_at",
+         "elapsed_sec", "modal_call_id", "run_dir", "error", "warnings"}
+    """
+    data = store.load(job_id)
+    if data is None:
+        return make_error("JOB_NOT_FOUND", f"No job with id {job_id!r}")
+
+    data = _refresh_modal_state(data)
+
+    try:
+        from datetime import datetime
+
+        created = datetime.strptime(data["created_at"], "%Y-%m-%dT%H:%M:%SZ")
+        elapsed = int((datetime.utcnow() - created).total_seconds())
+    except Exception:
+        elapsed = None
+
+    return make_success(
+        job_id=job_id,
+        state=data.get("status"),
+        modal_fn=data.get("modal_fn"),
+        created_at=data.get("created_at"),
+        updated_at=data.get("updated_at"),
+        elapsed_sec=elapsed,
+        modal_call_id=data.get("modal_call_id"),
+        run_dir=data.get("run_dir"),
+        error=data.get("error"),
+        warnings=data.get("warnings", []),
+    )
+
+
+# ---------------------------------------------------------------------------
+# Tool: rfdiffusion2_get_result
+# ---------------------------------------------------------------------------
+
+@mcp.tool()
+def rfdiffusion2_get_result(job_id: str) -> dict:
+    """Fetch results for a completed RFdiffusion2 job.
+
+    On the first call after completion this writes Modal's returned PDB/CIF
+    bytes to run_dir. Subsequent calls re-read from disk.
+
+    Args:
+        job_id: The id returned from rfdiffusion2_binder_design or
+            rfdiffusion2_enzyme_scaffold.
+
+    Returns:
+        {"status": "ok", "job_id", "run_dir", "modal_fn", "files"}
+        where files is a list of {path, rel_path, size_kb}.
+    """
+    data = store.load(job_id)
+    if data is None:
+        return make_error("JOB_NOT_FOUND", f"No job with id {job_id!r}")
+
+    data = _refresh_modal_state(data)
+    if data.get("status") != "completed":
+        return make_error(
+            "JOB_NOT_COMPLETED",
+            f"Job {job_id} is in state={data.get('status')}",
+            state=data.get("status"),
+            modal_error=data.get("error"),
+        )
+
+    run_dir = Path(data["run_dir"])
+
+    # First-touch: if run_dir is empty, re-fetch outputs from Modal
+    if not run_dir.exists() or not any(run_dir.iterdir()):
+        try:
+            import modal  # noqa: WPS433
+
+            call = modal.FunctionCall.from_id(data["modal_call_id"])
+            outputs = call.get(timeout=30)
+        except Exception as e:
+            return classify_modal_exception(e)
+        try:
+            write_outputs_to_disk(run_dir, outputs)
+        except Exception as e:
+            return make_error(
+                "RESULT_WRITE_FAILED",
+                f"Failed to write outputs to {run_dir}: {type(e).__name__}: {e}",
+            )
+
+    files = summarize_files(run_dir)
+    return make_success(
+        job_id=job_id,
+        run_dir=str(run_dir),
+        modal_fn=data.get("modal_fn"),
+        n_files=len(files),
+        files=files,
+    )
+
+
+# ---------------------------------------------------------------------------
+# Tool: rfdiffusion2_cancel
+# ---------------------------------------------------------------------------
+
+@mcp.tool()
+def rfdiffusion2_cancel(job_id: str) -> dict:
+    """Cancel a running RFdiffusion2 job via modal.FunctionCall.cancel().
+
+    Args:
+        job_id: The id returned from rfdiffusion2_binder_design or
+            rfdiffusion2_enzyme_scaffold.
+
+    Returns:
+        {"status": "ok", "job_id", "state"} or an error response.
+    """
+    data = store.load(job_id)
+    if data is None:
+        return make_error("JOB_NOT_FOUND", f"No job with id {job_id!r}")
+
+    if data.get("status") in ("completed", "failed", "cancelled"):
+        return make_success(
+            job_id=job_id,
+            state=data["status"],
+            message="Job is already terminal; nothing to cancel.",
+        )
+
+    try:
+        import modal  # noqa: WPS433
+
+        call = modal.FunctionCall.from_id(data["modal_call_id"])
+        call.cancel()
+    except Exception as e:
+        return make_error("CANCEL_FAILED", f"{type(e).__name__}: {e}", job_id=job_id)
+
+    store.update(job_id, status="cancelled", finished_at=utcnow_iso())
+    return make_success(job_id=job_id, state="cancelled")
+
+
+# ---------------------------------------------------------------------------
+# Tool: rfdiffusion2_list_jobs
+# ---------------------------------------------------------------------------
+
+@mcp.tool()
+def rfdiffusion2_list_jobs(status: Optional[str] = None, limit: int = 20) -> dict:
+    """List RFdiffusion2 jobs, newest first.
+
+    Args:
+        status: Filter to one of pending|running|completed|failed|cancelled.
+        limit: Max number of entries to return (default 20).
+
+    Returns:
+        {"status": "ok", "jobs": [...], "count": int}
+    """
+    if status is not None and status not in {
+        "pending", "running", "completed", "failed", "cancelled",
+    }:
+        return make_error(
+            "INVALID_PARAM",
+            f"status must be pending|running|completed|failed|cancelled, got {status!r}",
+        )
+    if not isinstance(limit, int) or limit <= 0:
+        return make_error("INVALID_PARAM", f"limit must be positive int, got {limit!r}")
+
+    entries = store.list_all(status=status, limit=limit)
+    brief = [
+        {
+            "job_id": d.get("job_id"),
+            "state": d.get("status"),
+            "modal_fn": d.get("modal_fn"),
+            "created_at": d.get("created_at"),
+            "run_dir": d.get("run_dir"),
+            "modal_call_id": d.get("modal_call_id"),
+        }
+        for d in entries
+    ]
+    return make_success(jobs=brief, count=len(brief))
+
+
+# ---------------------------------------------------------------------------
+# Tool: rfdiffusion2_list_ligands
+# ---------------------------------------------------------------------------
+
+@mcp.tool()
+def rfdiffusion2_list_ligands() -> dict:
+    """Return a table of common small-molecule ligand codes for RFdiffusion2.
+
+    No Modal call required — this is a local reference lookup.
+
+    Returns:
+        {"status": "ok", "ligands": {"CODE": "description", ...}}
+    """
+    return make_success(
+        ligands=COMMON_LIGANDS,
+        note=(
+            "Use the three-letter code as the `ligand` parameter in "
+            "rfdiffusion2_binder_design. Your PDB must contain the corresponding "
+            "HETATM records. Non-listed ligands may also work if present in the PDB."
+        ),
+    )
+
+
+# ---------------------------------------------------------------------------
+# Entry point
+# ---------------------------------------------------------------------------
 
 if __name__ == "__main__":
     mcp.run()

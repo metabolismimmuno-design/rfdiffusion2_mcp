@@ -1,167 +1,88 @@
 #!/bin/bash
 #===============================================================================
-# RFdiffusion2 MCP Quick Setup Script
+# rfdiffusion2_mcp Quick Setup (Modal backend)
 #===============================================================================
-# This script sets up the complete environment for RFdiffusion2 MCP server.
+# Creates a local venv, installs fastmcp + modal, and prints the claude mcp
+# add command. Requires conda/mamba and an already-authenticated modal CLI.
 #
-# After cloning the repository, run this script to set everything up:
+# IMPORTANT: Before first use you must deploy the RFdiffusion2 Modal app once:
+#   modal deploy ~/biomodals/modal_rfdiffusion2.py
+# This registers the `rfdiffusion2` app with functions:
+#   - small_molecule_binder
+#   - enzyme_scaffolding
+# so that modal.Function.from_name("rfdiffusion2", ...) resolves inside the MCP.
+#
+# Usage:
 #   cd rfdiffusion2_mcp
 #   bash quick_setup.sh
-#
-# Once setup is complete, register in Claude Code with the config shown at the end.
-#
-# Options:
-#   --skip-env        Skip conda environment creation
-#   --skip-repo       Skip cloning RFdiffusion2 repository
-#   --help            Show this help message
 #===============================================================================
 
 set -e
 
-# Colors for output
 RED='\033[0;31m'
 GREEN='\033[0;32m'
 YELLOW='\033[1;33m'
 BLUE='\033[0;34m'
-NC='\033[0m' # No Color
+NC='\033[0m'
 
-# Configuration
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ENV_DIR="${SCRIPT_DIR}/env"
-PYTHON_VERSION="3.11"
-REPO_DIR="${SCRIPT_DIR}/repo"
-RFDIFFUSION2_REPO="https://github.com/baker-laboratory/RFdiffusion2.git"
+PYTHON_VERSION="3.12"
 
-# Print banner
-echo -e "${BLUE}"
-echo "=============================================="
-echo "    RFdiffusion2 MCP Quick Setup Script      "
-echo "=============================================="
-echo -e "${NC}"
-
-# Helper functions
-info() { echo -e "${BLUE}[INFO]${NC} $1"; }
+info()    { echo -e "${BLUE}[INFO]${NC} $1"; }
 success() { echo -e "${GREEN}[SUCCESS]${NC} $1"; }
-warn() { echo -e "${YELLOW}[WARNING]${NC} $1"; }
-error() { echo -e "${RED}[ERROR]${NC} $1"; }
+warn()    { echo -e "${YELLOW}[WARNING]${NC} $1"; }
+error()   { echo -e "${RED}[ERROR]${NC} $1"; }
 
-# Check for conda/mamba
-check_conda() {
-    if command -v mamba &> /dev/null; then
-        CONDA_CMD="mamba"
-        info "Using mamba (faster package resolution)"
-    elif command -v conda &> /dev/null; then
-        CONDA_CMD="conda"
-        info "Using conda"
-    else
-        error "Neither conda nor mamba found. Please install Miniconda or Mambaforge first."
-        exit 1
-    fi
-}
-
-# Parse arguments
-SKIP_ENV=false
-SKIP_REPO=false
-
-while [[ $# -gt 0 ]]; do
-    case $1 in
-        --skip-env) SKIP_ENV=true; shift ;;
-        --skip-repo) SKIP_REPO=true; shift ;;
-        -h|--help)
-            echo "Usage: ./quick_setup.sh [OPTIONS]"
-            echo ""
-            echo "Options:"
-            echo "  --skip-env        Skip conda environment creation"
-            echo "  --skip-repo       Skip cloning RFdiffusion2 repository"
-            echo "  -h, --help        Show this help message"
-            exit 0
-            ;;
-        *) warn "Unknown option: $1"; shift ;;
-    esac
-done
-
-# Check prerequisites
-info "Checking prerequisites..."
-check_conda
-
-if ! command -v git &> /dev/null; then
-    error "git is not installed. Please install git first."
+if command -v mamba &> /dev/null; then
+    CREATE_MODE="mamba"
+elif command -v conda &> /dev/null; then
+    CREATE_MODE="conda"
+elif command -v "python${PYTHON_VERSION}" &> /dev/null; then
+    CREATE_MODE="venv"
+elif command -v python3 &> /dev/null; then
+    CREATE_MODE="venv-fallback"
+    warn "Neither conda/mamba nor python${PYTHON_VERSION} found; will use 'python3 -m venv'."
+else
+    error "No conda/mamba and no python3 on PATH. Install Miniconda or Python ${PYTHON_VERSION}+ first."
     exit 1
 fi
-success "Prerequisites check passed"
+info "Using ${CREATE_MODE}"
 
-# Step 1: Create conda environment
-echo ""
-echo -e "${BLUE}Step 1: Setting up conda environment${NC}"
-
-if [ "$SKIP_ENV" = true ]; then
-    info "Skipping environment creation (--skip-env)"
-elif [ -d "$ENV_DIR" ] && [ -f "$ENV_DIR/bin/python" ]; then
-    info "Environment already exists at: $ENV_DIR"
+echo
+info "Step 1: create venv at ${ENV_DIR}"
+if [ -d "${ENV_DIR}" ] && [ -x "${ENV_DIR}/bin/python" ]; then
+    info "Env already exists, skipping create."
 else
-    info "Creating conda environment with Python ${PYTHON_VERSION}..."
-    $CONDA_CMD create -p "$ENV_DIR" python=${PYTHON_VERSION} -y
+    case "${CREATE_MODE}" in
+        mamba|conda)
+            ${CREATE_MODE} create -p "${ENV_DIR}" python=${PYTHON_VERSION} -y
+            ;;
+        venv)
+            "python${PYTHON_VERSION}" -m venv "${ENV_DIR}"
+            ;;
+        venv-fallback)
+            python3 -m venv "${ENV_DIR}"
+            ;;
+    esac
 fi
 
-# Step 2: Clone repository
-echo ""
-echo -e "${BLUE}Step 2: Cloning RFdiffusion2 repository${NC}"
+echo
+info "Step 2: pip install fastmcp modal"
+"${ENV_DIR}/bin/pip" install --upgrade pip
+"${ENV_DIR}/bin/pip" install "fastmcp>=0.4" "modal>=1.0"
 
-if [ "$SKIP_REPO" = true ]; then
-    info "Skipping repository clone (--skip-repo)"
-elif [ -d "$REPO_DIR/RFdiffusion2" ]; then
-    info "RFdiffusion2 repository already exists"
-else
-    info "Cloning RFdiffusion2 repository..."
-    mkdir -p "$REPO_DIR"
-    git clone "$RFDIFFUSION2_REPO" "$REPO_DIR/RFdiffusion2" || warn "Could not clone RFdiffusion2 (may require access)"
-fi
+echo
+info "Step 3: verify imports"
+"${ENV_DIR}/bin/python" -c "import fastmcp, modal; print('fastmcp', fastmcp.__version__); print('modal', modal.__version__)"
+success "Imports OK"
 
-# Step 3: Install dependencies
-echo ""
-echo -e "${BLUE}Step 3: Installing dependencies${NC}"
+echo
+warn "One more step (manual): deploy the RFdiffusion2 Modal app if not already done:"
+echo "    modal deploy ~/biomodals/modal_rfdiffusion2.py"
+echo "(Only needed once — Modal caches the image after first build.)"
+echo
 
-if [ "$SKIP_ENV" = true ]; then
-    info "Skipping dependency installation (--skip-env)"
-else
-    info "Installing core dependencies..."
-    "${ENV_DIR}/bin/pip" install fastmcp==2.14.1 loguru==0.7.3 numpy pandas tqdm
-
-    info "Installing chai-lab..."
-    "${ENV_DIR}/bin/pip" install chai-lab
-
-    info "Reinstalling fastmcp..."
-    "${ENV_DIR}/bin/pip" install --ignore-installed fastmcp
-    success "Dependencies installed"
-fi
-
-# Step 4: Verify installation
-echo ""
-echo -e "${BLUE}Step 4: Verifying installation${NC}"
-
-"${ENV_DIR}/bin/python" -c "import fastmcp; import loguru; print('Core packages OK')" && success "Core packages verified" || error "Package verification failed"
-
-# Print summary
-echo ""
-echo -e "${GREEN}=============================================="
-echo "           Setup Complete!"
-echo "==============================================${NC}"
-echo ""
-echo "Environment: $ENV_DIR"
-echo ""
-echo -e "${YELLOW}Claude Code Configuration:${NC}"
-echo ""
-cat << EOF
-{
-  "mcpServers": {
-    "rfdiffusion2": {
-      "command": "${ENV_DIR}/bin/python",
-      "args": ["${SCRIPT_DIR}/src/server.py"]
-    }
-  }
-}
-EOF
-echo ""
-echo "To add to Claude Code:"
-echo "  claude mcp add rfdiffusion2 -- ${ENV_DIR}/bin/python ${SCRIPT_DIR}/src/server.py"
-echo ""
+echo -e "${GREEN}===== Setup complete =====${NC}"
+echo "Register with Claude Code:"
+echo "  claude mcp add rfdiffusion2_mcp -- ${ENV_DIR}/bin/python ${SCRIPT_DIR}/src/server.py"

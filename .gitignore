@@ -17,4 +17,4 @@ templates/
 tests/
 .gemini/
 repo/
-jobs/
+jobs/.DS_Store
