@@ -18,3 +18,5 @@ tests/
 .gemini/
 repo/
 jobs/.DS_Store
+
+.DS_Store
