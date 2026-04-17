@@ -216,6 +216,9 @@ def rfdiffusion2_binder_design(
         inference_steps: Diffusion timesteps (10..200, default 50).
         noise_scale: Noise scale factor (0.0..2.0, default 1.0).
         hotspot_res: Hotspot residue spec or 'auto' for automatic detection.
+            Format: comma-separated chain+residue pairs, e.g. "A45,A46,A50-A55".
+            Chain letter is required; bare numbers without a chain letter will error.
+            Use 'auto' (default) to let RFdiffusion2 select hotspots automatically.
         binding_radius: Radius around ligand to define binding site (Å), default 8.0.
         gpu: One of "A10G" | "A100" | "H100". Defaults to deploy-time setting.
         timeout_min: Modal function timeout in minutes (5..360, default deploy-time).
@@ -234,6 +237,21 @@ def rfdiffusion2_binder_design(
         if not ligand or not ligand.strip():
             raise SchemaError("INVALID_PARAM", "ligand must be a non-empty string (e.g. 'ATP')")
         ligand = ligand.strip().upper()
+        # Validate ligand code against HETATM records in the PDB
+        try:
+            hetatm_residues = set()
+            for line in pdb_abs.read_text(errors="replace").splitlines():
+                if line.startswith("HETATM") and len(line) >= 20:
+                    hetatm_residues.add(line[17:20].strip())
+            if hetatm_residues and ligand not in hetatm_residues:
+                warnings.append(
+                    f"Ligand '{ligand}' not found in HETATM records of {pdb_abs.name}. "
+                    f"Found residue codes: {', '.join(sorted(hetatm_residues))}. "
+                    "RFdiffusion2 will fail if the ligand code does not match the PDB — "
+                    "verify the three-letter code matches exactly."
+                )
+        except Exception:
+            pass  # Non-critical; skip silently if PDB can't be parsed here
         warnings.extend(validate_int_range(num_designs, "num_designs", 1, 50, warn_above=20))
         warnings.extend(validate_int_range(min_length, "min_length", 10, 300))
         warnings.extend(validate_int_range(max_length, "max_length", 10, 300))
@@ -362,6 +380,7 @@ def rfdiffusion2_enzyme_scaffold(
             Format: "<free_len>,<chain><res>-<chain><res>,..."
             Example: "46,A106-106,59,A166-166,2,A169-169,23,A193-193,46"
         contig_atoms: Dict-formatted string of active-site atom selections per residue.
+            Must use Python single-quote syntax (not JSON double-quotes).
             Example: "{'A106':'NE,CD,CZ','A166':'OD1,CG'}"
         num_designs: Number of scaffold backbones to generate (1..50, default 5).
         inference_steps: Diffusion timesteps (10..200, default 50).
